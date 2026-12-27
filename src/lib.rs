@@ -341,6 +341,9 @@ impl<S: Sender, const MAX_LISTENER_HANDLES: usize, const MAX_REQ_HANDLES: usize>
 /// Implemented by a transport binding for sending packets.
 pub trait Sender {
     /// Send a packet fragmented by `fragmenter` with the payload `payload`
+    ///
+    /// The buffer passed to [`Fragmenter::fragment_vectored`] must be at least
+    /// [`get_mtu`](Sender::get_mtu) plus the four byte MCTP transport header.
     fn send_vectored(&mut self, eid: Eid, fragmenter: Fragmenter, payload: &[&[u8]])
     -> Result<Tag>;
     /// Get the MTU of a MCTP packet fragment (without transport headers)
@@ -386,7 +389,8 @@ mod test {
             payload: &[&[u8]],
         ) -> core::result::Result<mctp::Tag, mctp::Error> {
             loop {
-                let mut buf = [0; MTU];
+                // Add four bytes for the MCTP transport header
+                let mut buf = vec![0; MTU + 4];
                 match fragmenter.fragment_vectored(payload, &mut buf) {
                     mctp_estack::fragment::SendOutput::Packet(items) => {
                         self.packets.borrow_mut().push(items.into())
