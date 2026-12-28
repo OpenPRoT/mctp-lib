@@ -39,7 +39,8 @@ impl<W: Write> Sender for IoSerialSender<W> {
         payload: &[&[u8]],
     ) -> mctp::Result<mctp::Tag> {
         loop {
-            let mut pkt = [0; mctp_lib::serial::MTU_MAX];
+            // Add four bytes for the MCTP transport header
+            let mut pkt = [0; mctp_lib::serial::MTU_MAX + 4];
             let fragment = fragmenter.fragment_vectored(payload, &mut pkt);
             match fragment {
                 SendOutput::Packet(items) => {
