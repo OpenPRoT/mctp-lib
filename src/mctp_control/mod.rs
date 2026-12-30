@@ -243,6 +243,8 @@ pub struct MctpControlHeader {
     /// the same message terminus. The Instance ID field is also used to match up
     /// a particular instance of an MCTP Response message with the
     /// corresponding instance of an MCTP Request message.
+    ///
+    /// The Instance ID is 5 bits wide (`0x00..=0x1F`).
     pub instance_id: u8,
     /// For Request messages, this field is a command code
     /// indicating the type of MCTP operation the packet is requesting.
@@ -251,6 +253,9 @@ pub struct MctpControlHeader {
 }
 
 impl MctpControlHeader {
+    /// Mask of the 5 bit Instance ID field
+    const INSTANCE_ID_MASK: u8 = 0b0001_1111;
+
     /// Create a new MCTP Control Protocol header
     pub fn new(request: bool, datagram: bool, instance_id: u8, command_code: CommandCode) -> Self {
         Self {
@@ -267,6 +272,9 @@ impl MctpCodec<'_> for MctpControlHeader {
         if buffer.len() < MctpControlHeader::MCTP_CODEC_MIN_SIZE {
             return Err(MctpCodecError::BufferTooShort);
         }
+        if self.instance_id > MctpControlHeader::INSTANCE_ID_MASK {
+            return Err(MctpCodecError::InvalidData);
+        }
 
         *(buffer.get_mut(0).ok_or(MctpCodecError::InternalError)?) =
             (((self.request as u8) << 7) | ((self.datagram as u8) << 6) | self.instance_id);
@@ -282,7 +290,9 @@ impl MctpCodec<'_> for MctpControlHeader {
         let request: bool = (buffer.first().ok_or(MctpCodecError::InvalidData)? & 0b1000_0000) != 0;
         let datagram: bool =
             (buffer.first().ok_or(MctpCodecError::InvalidData)? & 0b0100_0000) != 0;
-        let instance_id: u8 = (buffer.first().ok_or(MctpCodecError::InvalidData)? & 0b0011_1111);
+        // Bit 5 is reserved and ignored on receipt.
+        let instance_id: u8 = (buffer.first().ok_or(MctpCodecError::InvalidData)?
+            & MctpControlHeader::INSTANCE_ID_MASK);
         let command_code: CommandCode = (*buffer.get(1).ok_or(MctpCodecError::InvalidData)?).into();
 
         Ok(Self {
@@ -1421,7 +1431,7 @@ mod tests {
 
     #[test]
     fn test_mctp_control_header_decode_all_flags() {
-        let buffer = [0xFF, 0x03]; // request=1, datagram=1, instance_id=0x3F, cmd=0x03
+        let buffer = [0xFF, 0x03]; // request=1, datagram=1, rsvd=1, instance_id=0x1F, cmd=0x03
 
         let result = MctpControlHeader::decode(&buffer);
 
@@ -1429,7 +1439,7 @@ mod tests {
         let header = result.unwrap();
         assert!(header.request);
         assert!(header.datagram);
-        assert_eq!(header.instance_id, 0x3F);
+        assert_eq!(header.instance_id, 0x1F);
         assert_eq!(header.command_code, CommandCode::GetEndpointUUID);
     }
 
@@ -1473,7 +1483,7 @@ mod tests {
 
     #[test]
     fn test_mctp_control_header_round_trip() {
-        let original = MctpControlHeader::new(true, true, 0x2A, CommandCode::GetMCTPVersionSupport);
+        let original = MctpControlHeader::new(true, true, 0x1A, CommandCode::GetMCTPVersionSupport);
 
         let mut buffer = [0u8; 4];
         let encode_result = original.encode(&mut buffer);
@@ -1488,8 +1498,8 @@ mod tests {
 
     #[test]
     fn test_mctp_control_header_instance_id_boundary() {
-        // Test maximum valid instance_id (6 bits = 0x3F)
-        let header = MctpControlHeader::new(false, false, 0x3F, CommandCode::GetEndpointID);
+        // Test maximum valid instance_id (5 bits = 0x1F)
+        let header = MctpControlHeader::new(false, false, 0x1F, CommandCode::GetEndpointID);
 
         let mut buffer = [0u8; 4];
         let encode_result = header.encode(&mut buffer);
@@ -1499,7 +1509,20 @@ mod tests {
         assert!(decode_result.is_ok());
 
         let decoded = decode_result.unwrap();
-        assert_eq!(decoded.instance_id, 0x3F);
+        assert_eq!(decoded.instance_id, 0x1F);
+    }
+
+    #[test]
+    fn test_mctp_control_header_encode_instance_id_out_of_range() {
+        // Out of range instance IDs must not leak into the rsvd, D or Rq bits
+        for instance_id in [0x20, 0x40, 0x80, 0xFF] {
+            let header =
+                MctpControlHeader::new(false, false, instance_id, CommandCode::GetEndpointID);
+
+            let mut buffer = [0u8; 4];
+            assert_eq!(header.encode(&mut buffer), Err(MctpCodecError::InvalidData));
+            assert_eq!(buffer, [0u8; 4]);
+        }
     }
 
     #[test]
@@ -1982,7 +2005,7 @@ mod tests {
 
     #[test]
     fn test_mctp_control_message_round_trip() {
-        let header = MctpControlHeader::new(true, false, 0x20, CommandCode::GetEndpointUUID);
+        let header = MctpControlHeader::new(true, false, 0x12, CommandCode::GetEndpointUUID);
         let message_body = &[0x12, 0x34, 0x56, 0x78];
         let original = MctpControlMessage::new(header, message_body);
 
