@@ -738,14 +738,14 @@ impl TryFrom<u8> for EidType {
 #[derive(PartialEq, Eq, Copy, Clone, Hash, Debug)]
 #[allow(missing_docs)]
 pub struct GetEndpointIDResponse {
-    completion_code: CompletionCode,
+    pub completion_code: CompletionCode,
     /// The Endpoint ID that was asked for
     ///
     /// `0x00` = EID not yet assigned.
-    eid: Eid,
-    endpoint_type: EndpointType,
-    eid_type: EidType,
-    transport_specific_information: u8,
+    pub eid: Eid,
+    pub endpoint_type: EndpointType,
+    pub eid_type: EidType,
+    pub transport_specific_information: u8,
 }
 
 impl GetEndpointIDResponse {
@@ -956,7 +956,7 @@ pub struct GetMCTPVersionSupportRequest {
     /// Type Number references a binding spec, the reported
     /// version is of the binding spec and not of the associated
     /// base spec.
-    mctp_message_type: MctpMessageType,
+    pub mctp_message_type: MctpMessageType,
 }
 
 impl GetMCTPVersionSupportRequest {
