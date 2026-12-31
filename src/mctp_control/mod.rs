@@ -22,7 +22,7 @@
 
 #![allow(unused)]
 
-use mctp::{Eid, Error};
+use mctp::{Eid, Error, MCTP_ADDR_NULL};
 
 mod codec;
 pub use crate::mctp_control::codec::{MctpCodec, MctpCodecError};
@@ -537,6 +537,17 @@ impl From<EidAllocationStatus> for u8 {
     }
 }
 
+/// Decode the EID reported in a Set/Get Endpoint ID response
+///
+/// An endpoint without an assigned EID reports the null EID (`0x00`).
+/// The value carries no meaning for responses with an error completion code.
+fn decode_response_eid(completion_code: CompletionCode, eid: u8) -> Result<Eid, MctpCodecError> {
+    if completion_code != CompletionCode::Success || eid == MCTP_ADDR_NULL.0 {
+        return Ok(Eid(eid));
+    }
+    Eid::new_normal(eid).map_err(|_| MctpCodecError::InvalidData)
+}
+
 /// Response to a [SetEndpointIdRequest]
 #[derive(PartialEq, Eq, Clone, Copy, Hash, Debug)]
 #[allow(missing_docs)]
@@ -630,8 +641,10 @@ impl MctpCodec<'_> for SetEndpointIdResponse {
         let eid_allocation_status =
             EidAllocationStatus::try_from(*buffer.get(1).ok_or(MctpCodecError::InvalidData)?)
                 .map_err(|_| MctpCodecError::InvalidData)?;
-        let eid_setting = Eid::new_normal(*buffer.get(2).ok_or(MctpCodecError::InvalidData)?)
-            .map_err(|_| MctpCodecError::InvalidData)?;
+        let eid_setting = decode_response_eid(
+            completion_code,
+            *buffer.get(2).ok_or(MctpCodecError::InvalidData)?,
+        )?;
         let eid_pool_size = *buffer.get(3).ok_or(MctpCodecError::InvalidData)?;
 
         Ok(SetEndpointIdResponse {
@@ -815,8 +828,10 @@ impl MctpCodec<'_> for GetEndpointIDResponse {
         }
         let completion_code =
             CompletionCode::from(*buffer.first().ok_or(MctpCodecError::InvalidData)?);
-        let eid = Eid::new_normal(*buffer.get(1).ok_or(MctpCodecError::InvalidData)?)
-            .map_err(|_| MctpCodecError::InvalidData)?;
+        let eid = decode_response_eid(
+            completion_code,
+            *buffer.get(1).ok_or(MctpCodecError::InvalidData)?,
+        )?;
         let endpoint_type =
             EndpointType::try_from(*buffer.get(2).ok_or(MctpCodecError::InvalidData)?)
                 .map_err(|_| MctpCodecError::InvalidData)?;
@@ -1818,6 +1833,53 @@ mod tests {
         assert_eq!(response.completion_code, CompletionCode::ErrorInvalidLength);
         assert_eq!(response.bridge_endpoint_id, Eid(0));
         assert_eq!(response.physical_address, [0; 6]);
+    }
+
+    #[test]
+    fn test_set_endpoint_id_response_decode_null_eid() {
+        // Rejected assignment by an endpoint that has no EID yet
+        let response = SetEndpointIdResponse::decode(&[0x00, 0x10, 0x00, 0x00]).unwrap();
+        assert_eq!(
+            response.eid_assignment_status,
+            EidAssignmentStatus::Rejected
+        );
+        assert_eq!(response.eid_setting, MCTP_ADDR_NULL);
+
+        // Error responses have to round-trip
+        let original = SetEndpointIdResponse::new_err(CompletionCode::ErrorInvalidData);
+        let mut buffer = [0u8; 4];
+        original.encode(&mut buffer).unwrap();
+        assert_eq!(SetEndpointIdResponse::decode(&buffer), Ok(original));
+
+        // Reserved EIDs are still rejected in successful responses
+        for eid in [0x01, 0x07, 0xFF] {
+            assert_eq!(
+                SetEndpointIdResponse::decode(&[0x00, 0x00, eid, 0x00]),
+                Err(MctpCodecError::InvalidData)
+            );
+        }
+    }
+
+    #[test]
+    fn test_get_endpoint_id_response_decode_null_eid() {
+        // EID not yet assigned
+        let response = GetEndpointIDResponse::decode(&[0x00, 0x00, 0x00, 0x00]).unwrap();
+        assert_eq!(response.completion_code, CompletionCode::Success);
+        assert_eq!(response.eid, MCTP_ADDR_NULL);
+
+        // Error responses have to round-trip
+        let original = GetEndpointIDResponse::new_err(CompletionCode::ErrorNotReady);
+        let mut buffer = [0u8; 4];
+        original.encode(&mut buffer).unwrap();
+        assert_eq!(GetEndpointIDResponse::decode(&buffer), Ok(original));
+
+        // Reserved EIDs are still rejected in successful responses
+        for eid in [0x01, 0x07, 0xFF] {
+            assert_eq!(
+                GetEndpointIDResponse::decode(&[0x00, eid, 0x00, 0x00]),
+                Err(MctpCodecError::InvalidData)
+            );
+        }
     }
 
     // Encode/decode round-trip tests
