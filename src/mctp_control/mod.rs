@@ -1066,6 +1066,9 @@ impl<'a> MctpCodec<'a> for GetMCTPVersionSupportResponse<'a> {
     fn encode(&self, buffer: &mut [u8]) -> Result<usize, MctpCodecError> {
         let max_version_pos = 2 + (self.version_count as usize) * 4;
 
+        if self.version_codes.len() != (self.version_count as usize) * 4 {
+            return Err(MctpCodecError::InvalidData);
+        }
         if buffer.len() < max_version_pos {
             return Err(MctpCodecError::BufferTooShort);
         }
@@ -1186,6 +1189,9 @@ impl<'a> GetMctpMessageTypeSupportResponse<'a> {
 impl<'a> MctpCodec<'a> for GetMctpMessageTypeSupportResponse<'a> {
     fn encode(&self, buffer: &mut [u8]) -> Result<usize, MctpCodecError> {
         let required_len = 2 + (self.message_type_count as usize);
+        if self.message_types.len() != self.message_type_count as usize {
+            return Err(MctpCodecError::InvalidData);
+        }
         if buffer.len() < required_len {
             return Err(MctpCodecError::BufferTooShort);
         }
@@ -1743,6 +1749,68 @@ mod tests {
         assert_eq!(response.completion_code, CompletionCode::Success);
         assert_eq!(response.message_type_count, 3);
         assert_eq!(response.message_types, message_types);
+    }
+
+    #[test]
+    fn test_get_mctp_version_support_response_encode_count_mismatch() {
+        let mut buffer = [0u8; 64];
+
+        // Trailing bytes that do not form a whole version number entry
+        let version_codes = &[0xF1, 0xF0, 0xFF, 0x00, 0xAA, 0xBB];
+        let response = GetMCTPVersionSupportResponse::new(CompletionCode::Success, version_codes);
+        assert_eq!(
+            response.encode(&mut buffer),
+            Err(MctpCodecError::InvalidData)
+        );
+
+        // Count not matching the number of entries
+        let version_codes = &[0xF1, 0xF0, 0xFF, 0x00];
+        for version_count in [0, 2] {
+            let response = GetMCTPVersionSupportResponse {
+                completion_code: CompletionCode::Success,
+                version_count,
+                version_codes,
+            };
+            assert_eq!(
+                response.encode(&mut buffer),
+                Err(MctpCodecError::InvalidData)
+            );
+        }
+
+        // More entries than fit into the count
+        let version_codes = &[0u8; 256 * 4];
+        let response = GetMCTPVersionSupportResponse::new(CompletionCode::Success, version_codes);
+        assert_eq!(
+            response.encode(&mut buffer),
+            Err(MctpCodecError::InvalidData)
+        );
+    }
+
+    #[test]
+    fn test_get_mctp_message_type_support_response_encode_count_mismatch() {
+        let mut buffer = [0u8; 300];
+
+        let message_types = &[0x00, 0x01, 0x02];
+        for message_type_count in [0, 2, 4] {
+            let response = GetMctpMessageTypeSupportResponse {
+                completion_code: CompletionCode::Success,
+                message_type_count,
+                message_types,
+            };
+            assert_eq!(
+                response.encode(&mut buffer),
+                Err(MctpCodecError::InvalidData)
+            );
+        }
+
+        // More message types than fit into the count
+        let message_types = &[0u8; 256];
+        let response =
+            GetMctpMessageTypeSupportResponse::new(CompletionCode::Success, message_types);
+        assert_eq!(
+            response.encode(&mut buffer),
+            Err(MctpCodecError::InvalidData)
+        );
     }
 
     #[test]
