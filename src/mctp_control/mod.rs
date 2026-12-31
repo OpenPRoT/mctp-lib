@@ -462,7 +462,12 @@ impl MctpCodec<'_> for SetEndpointIdRequest {
         }
         let op = *buffer.first().ok_or(MctpCodecError::InvalidData)?;
         let eid = *buffer.get(1).ok_or(MctpCodecError::InvalidData)?;
-        let eid = Eid::new_normal(eid).map_err(|_| MctpCodecError::InvalidData)?;
+        // The EID is only meaningful for Set EID and Force EID, it shall be
+        // ignored for Reset EID and Set Discovered Flag.
+        let eid = match op & 0b0000_0011 {
+            0x00 | 0x01 => Eid::new_normal(eid).map_err(|_| MctpCodecError::InvalidData)?,
+            _ => Eid(eid),
+        };
         let operation =
             SetEndpointIDOperation::try_from((op, eid)).map_err(|_| MctpCodecError::InvalidData)?;
         Ok(SetEndpointIdRequest(operation))
@@ -1838,6 +1843,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn test_set_endpoint_id_request_decode_ignored_eid() {
+        // The EID byte is ignored for Reset EID and Set Discovered Flag
+        for eid in [0x00, 0x01, 0x07, 0xFF] {
+            assert_eq!(
+                SetEndpointIdRequest::decode(&[0x02, eid]),
+                Ok(SetEndpointIdRequest(SetEndpointIDOperation::ResetEid))
+            );
+            assert_eq!(
+                SetEndpointIdRequest::decode(&[0x03, eid]),
+                Ok(SetEndpointIdRequest(
+                    SetEndpointIDOperation::SetDiscoveredFlag
+                ))
+            );
+            // but has to be a valid EID for Set EID and Force EID
+            assert_eq!(
+                SetEndpointIdRequest::decode(&[0x00, eid]),
+                Err(MctpCodecError::InvalidData)
+            );
+            assert_eq!(
+                SetEndpointIdRequest::decode(&[0x01, eid]),
+                Err(MctpCodecError::InvalidData)
+            );
+        }
     }
 
     #[test]
