@@ -40,18 +40,10 @@ pub mod mctp_control;
 struct ReqHandle {
     /// Destination EID
     eid: Eid,
-    /// Tag from last send operation
-    ///
-    /// Has to be cleared upon receiving a response.
-    // A no-expire option might be added as a future improvement.
-    last_tag: Option<Tag>,
 }
 impl ReqHandle {
     fn new(eid: Eid) -> ReqHandle {
-        ReqHandle {
-            eid,
-            last_tag: None,
-        }
+        ReqHandle { eid }
     }
 }
 
@@ -249,6 +241,7 @@ impl<S: Sender, const MAX_LISTENER_HANDLES: usize, const MAX_REQ_HANDLES: usize>
     /// Unbind a listener/request
     ///
     /// This has to be called to free the request/listener slot.
+    /// Pending flows and messages that have not been received yet are discarded.
     /// Returns [BadArgument](Error::BadArgument) for cookies that are malformed or non-existent.
     pub fn unbind(&mut self, cookie: AppCookie) -> Result<()> {
         if Self::cookie_is_listener(&cookie) {
@@ -257,23 +250,17 @@ impl<S: Sender, const MAX_LISTENER_HANDLES: usize, const MAX_REQ_HANDLES: usize>
                 .ok_or(Error::InternalError)?
                 .take()
                 .ok_or(Error::BadArgument)?;
-            Ok(())
         } else {
-            let req = self
-                .requests
+            self.requests
                 .get_mut(Self::requests_index_from_cookie(cookie).ok_or(Error::BadArgument)?)
                 .ok_or(Error::InternalError)?
                 .take()
                 .ok_or(Error::BadArgument)?;
-            if let ReqHandle {
-                eid,
-                last_tag: Some(tag),
-            } = req
-            {
-                self.stack.cancel_flow(eid, tag.tag());
-            }
-            Ok(())
         }
+        // The cookie will be handed out again, make sure nothing associated
+        // with it can be received through the next handle.
+        self.stack.cancel_flow_bycookie(cookie);
+        Ok(())
     }
 
     fn lookup_request(&self, cookie: AppCookie) -> Option<&ReqHandle> {
@@ -357,7 +344,7 @@ mod test {
 
     use mctp::Eid;
 
-    use crate::{Router, Sender};
+    use crate::{AppCookie, Router, Sender};
 
     struct DoNothingSender;
 
@@ -440,6 +427,118 @@ mod test {
         for request in router.requests {
             assert!(request.is_none());
         }
+    }
+
+    /// Unbinding a handle must discard its flows and retained messages,
+    /// so they are not received through a new handle reusing the cookie.
+    #[test]
+    fn unbind_discards_pending_messages() {
+        const REQ_HANDLES: usize = 8;
+        const LISTENER_HANDLES: usize = 8;
+        let buf_out_a = RefCell::new(Vec::new());
+        let outbound_a: BufferSender<255> = BufferSender {
+            packets: &buf_out_a,
+        };
+        let mut router_a: Router<_, LISTENER_HANDLES, REQ_HANDLES> =
+            Router::new(Eid(42), 0, outbound_a);
+
+        let buf_out_b = RefCell::new(Vec::new());
+        let outbound_b: BufferSender<255> = BufferSender {
+            packets: &buf_out_b,
+        };
+        let mut router_b: Router<_, LISTENER_HANDLES, REQ_HANDLES> =
+            Router::new(Eid(112), 0, outbound_b);
+
+        let listener = router_a.listener(mctp::MsgType(0)).unwrap();
+        let payload = [1; 8];
+
+        // Send two requests from B to A and let A respond to both
+        let mut requesters = Vec::new();
+        for _ in 0..2 {
+            let requester = router_b.req(Eid(42)).unwrap();
+            router_b
+                .send(
+                    None,
+                    mctp::MsgType(0),
+                    None,
+                    mctp::MsgIC(false),
+                    requester,
+                    &payload,
+                )
+                .unwrap();
+            requesters.push(requester);
+        }
+        for pkt in buf_out_b.borrow_mut().drain(..) {
+            router_a.inbound(&pkt).unwrap();
+        }
+        for _ in 0..2 {
+            let message = router_a.recv(listener).unwrap();
+            let (source, typ, tag, ic) = (message.source, message.typ, message.tag, message.ic);
+            drop(message);
+            router_a
+                .send(
+                    Some(source),
+                    typ,
+                    Some(super::Tag::Unowned(tag.tag())),
+                    ic,
+                    listener,
+                    &payload,
+                )
+                .unwrap();
+        }
+        let [resp_0, resp_1]: [Vec<u8>; 2] = buf_out_a
+            .borrow_mut()
+            .drain(..)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let [req_0, req_1]: [AppCookie; 2] = requesters.try_into().unwrap();
+
+        // The response to the first request is retained before unbinding
+        assert_eq!(router_b.inbound(&resp_0).unwrap(), Some(req_0));
+        router_b.unbind(req_0).unwrap();
+        let reused = router_b.req(Eid(42)).unwrap();
+        assert_eq!(reused, req_0);
+        assert!(
+            router_b.recv(reused).is_none(),
+            "retained message of an unbound handle was received"
+        );
+
+        // The response to the second request arrives after the handle was reused
+        router_b.unbind(req_1).unwrap();
+        let reused = router_b.req(Eid(42)).unwrap();
+        assert_eq!(reused, req_1);
+        assert!(router_b.inbound(&resp_1).is_err());
+        assert!(
+            router_b.recv(reused).is_none(),
+            "response to an unbound handle was received"
+        );
+
+        // A retained request is not received by a new listener in the same slot
+        router_b.listener(mctp::MsgType(0)).unwrap();
+        let requester = router_a.req(Eid(112)).unwrap();
+        router_a
+            .send(
+                None,
+                mctp::MsgType(0),
+                None,
+                mctp::MsgIC(false),
+                requester,
+                &payload,
+            )
+            .unwrap();
+        let mut cookie = None;
+        for pkt in buf_out_a.borrow_mut().drain(..) {
+            cookie = router_b.inbound(&pkt).unwrap();
+        }
+        let cookie = cookie.unwrap();
+        router_b.unbind(cookie).unwrap();
+        let other = router_b.listener(mctp::MsgType(5)).unwrap();
+        assert_eq!(other, cookie);
+        assert!(
+            router_b.recv(other).is_none(),
+            "retained message of an unbound listener was received"
+        );
     }
 
     /// Create two routers, send a request from B to A and receive the echo response
